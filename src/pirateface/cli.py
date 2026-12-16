@@ -212,7 +212,10 @@ def _main():
             "  pf keep publish|resolve      a magnet pointer on the DHT, found by repo id\n"
             "  pf find-model FILE           what listed models hold this file (sha256)\n"
             "  pf origin <path...>          where local model files came from (--index for offline)\n"
-            "  pf dedupe                    find duplicate Hugging Face cache blobs (--apply to hardlink)"
+            "  pf dedupe                    find duplicate Hugging Face cache blobs (--apply to hardlink)\n"
+            "  pf keygen [--org ORG]        generate an Ed25519 provenance signing keypair\n"
+            "  pf sign ORG/REPO --rev REV   sign a release v1.1 btmh with OpenSSH SSHSIG\n"
+            "  pf verify ORG/REPO --rev REV verify a release provenance signature (offline or online)"
         ),
     )
     from pirateface.client.api import VERSION
@@ -479,9 +482,10 @@ def _main():
 
     dedupe.register(sub)
     origin.register(sub)
-    from pirateface import keep
+    from pirateface import keep, provenance
 
     keep.register(sub)
+    provenance.register(sub)
     args = p.parse_args()
 
     if args.cmd == "seed":
@@ -540,6 +544,9 @@ def _main():
 
     if args.cmd == "keep":
         return keep.run(args)
+
+    if args.cmd in ("keygen", "sign", "verify"):
+        return provenance.run(args)
 
     from pirateface import config, magnet, ui
     from pirateface._internal.regex import REPO_STRICT
