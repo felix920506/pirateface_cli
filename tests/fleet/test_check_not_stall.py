@@ -79,9 +79,10 @@ class CheckingIsNotStallTests(unittest.TestCase):
         first = plan.models[0].files
         with tempfile.TemporaryDirectory() as tmp:
             fleet = Path(tmp)
-            fetch = mock.Mock(side_effect=[("a", first), KeyboardInterrupt])
-            with mock.patch.object(runner, "fetch_model", fetch), self.assertRaises(KeyboardInterrupt):
-                runner._apply(10**6, plan, fleet, Store(fleet), {})
+            client = mock.Mock()
+            client.fetch.side_effect = [("a", first), KeyboardInterrupt]
+            with self.assertRaises(KeyboardInterrupt):
+                runner._apply(10**6, plan, fleet, Store(fleet), client)
             again = Store(fleet)
             again.load()
             self.assertEqual([(e.infohash, e.path) for e in again.entries], [("a" * 40, "a.bin")])

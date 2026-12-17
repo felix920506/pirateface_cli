@@ -91,12 +91,13 @@ _SMART_SEED_DESCRIPTION = (
     "needs most -- ranked by scarcity and demand -- into a dedicated folder, and seeds them from there. It "
     "re-checks the plan about every 45 minutes and evicts only the files the plan names, and only when "
     "higher-priority files need the space. Files are only ever placed inside the Smart Seeding directory; user "
-    "download folders are never touched. Keeps running to keep seeding; Ctrl-C stops it."
+    "download folders are never touched. Keeps running to keep seeding; Ctrl-C stops it. With --client "
+    "qbittorrent the torrents run in qBittorrent instead, which keeps seeding after pf stops; pf runs to follow the plan."
 )
 
 
 def _add_smart_seed_options(fl, budget_required=True):
-    """The --budget/--dir/--max-down/--max-up options: required on pf smart-seed, optional (and activating) on pf seed."""
+    """The --budget/--dir/--max-down/--max-up/--client options: required on pf smart-seed, optional (and activating) on pf seed."""
     budget_help = "disk space to pledge: a size like 200G or 1.5T (binary units), or a whole number of bytes"
     if not budget_required:
         budget_help += " (activates Smart Seeding)"
@@ -126,6 +127,14 @@ def _add_smart_seed_options(fl, budget_required=True):
         type=_swarm_rate,
         metavar="MB/s",
         help="cap Smart Seeding's upload at this many decimal MB/s (default: unlimited)",
+    )
+    fl.add_argument(
+        "--client",
+        choices=("internal", "qbittorrent"),
+        default=None,
+        help="where the torrents run: pf's own session (internal, the default; seeds while pf runs) or "
+        "qBittorrent over its Web UI (QBT_URL, QBT_USER, QBT_PASS; keeps seeding after pf stops). "
+        "qBittorrent must see --dir at the same path",
     )
 
 
@@ -530,9 +539,10 @@ def _main():
             if args.repo_id or args.folder:
                 sys.exit("error: --budget activates Smart Seeding; do not pass a model repo or folder")
             args.cmd = "smart-seed"
-        elif args.dir is not None or args.max_down is not None or args.max_up is not None:
+        elif args.dir is not None or args.max_down is not None or args.max_up is not None or args.client is not None:
             sys.exit(
-                "error: --dir, --max-down and --max-up require --budget: pf seed --budget SIZE activates Smart Seeding"
+                "error: --dir, --max-down, --max-up and --client require --budget: "
+                "pf seed --budget SIZE activates Smart Seeding"
             )
 
     if args.cmd == "index":

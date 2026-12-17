@@ -37,6 +37,7 @@ pf seed --update-trackers   # add your seeding tracker to torrents already seedi
 pf seed --per-file          # one swarm per shared file (1 MiB+), on by default (--no-per-file to turn off)
 pf seed --budget 200G       # download and seed the most-needed model files, in a dedicated folder
                             # (pf smart-seed --budget 200G is the same command)
+                            # (--client qbittorrent runs the torrents in qBittorrent, which keeps seeding after pf stops)
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face
 pf work --hashing-threads 3  # stream and hash up to three files of the same model at once

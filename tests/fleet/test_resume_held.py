@@ -9,7 +9,7 @@ from unittest import mock
 import libtorrent as lt
 
 from pirateface.client.files import _file_index
-from pirateface.fleet import runner
+from pirateface.fleet import runner, session
 from pirateface.fleet.store import HeldFile, Store
 
 
@@ -46,7 +46,8 @@ class ResumeHeldTests(unittest.TestCase):
         target.write_bytes(self.payload)
         self.held = Store(self.fleet)
         self.held.entries = [_held(self.ih, size=len(self.payload))]
-        self.handles = {}
+        self.client = session.Session(self.fleet)
+        self.handles = self.client.handles
         self.session = lt.session(
             {
                 "listen_interfaces": "127.0.0.1:0",
@@ -65,12 +66,12 @@ class ResumeHeldTests(unittest.TestCase):
 
     def resume(self, data):
         with (
-            mock.patch.object(runner, "_get_session", return_value=self.session),
+            mock.patch.object(session, "_get_session", return_value=self.session),
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.torrent_file", return_value=data),
         ):
             t0 = time.monotonic()
-            runner._resume_held(self.fleet, self.held, self.handles)
+            runner._keep_seeding(self.client, self.held)
             return time.monotonic() - t0
 
     def checked(self):
@@ -91,7 +92,7 @@ class ResumeHeldTests(unittest.TestCase):
         other = _file_index(ti, "config.json")
         self.assertEqual(h.file_progress(lt.torrent_handle.piece_granularity)[i], len(self.payload))
         self.assertEqual(h.file_priority(other), 0)
-        runner._demote_unverified(self.fleet, self.held, self.handles)
+        runner._demote_unverified(self.fleet, self.held, self.client)
         self.assertFalse(self.held.entries[0].partial)
 
     def test_corrupt_held_file_becomes_partial(self):
@@ -101,14 +102,14 @@ class ResumeHeldTests(unittest.TestCase):
         h = self.checked()
         i = _file_index(h.torrent_file(), "x.bin")
         self.assertEqual(h.file_priority(i), 0)
-        runner._demote_unverified(self.fleet, self.held, self.handles)
+        runner._demote_unverified(self.fleet, self.held, self.client)
         self.assertTrue(self.held.entries[0].partial)
         self.assertEqual(self.held.held_roots(), [])
 
     def test_no_torrent_file_does_not_block_or_demote(self):
         self.assertLess(self.resume(None), 1.0)
         self.assertIn(self.ih, self.handles)
-        runner._demote_unverified(self.fleet, self.held, self.handles)
+        runner._demote_unverified(self.fleet, self.held, self.client)
         self.assertFalse(self.held.entries[0].partial)
 
     def test_missing_file_not_readded(self):
