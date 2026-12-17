@@ -51,6 +51,56 @@ BACKOFF_CAP = 30 * 60
 ASK_SECONDS = 120  # the startup question about unrecorded files; no answer keeps them
 
 
+class Session:
+    """The client Smart Seeding's torrents run in: here pf's own libtorrent session, whose torrents seed only while
+    pf runs. fleet/qbittorrent.py has the same calls for qBittorrent. handles maps each infohash to its open handle."""
+
+    name = "pf's own BitTorrent session"
+
+    def __init__(self, fleet_dir):
+        self.fleet_dir = fleet_dir
+        self.handles = {}
+
+    def resume(self, held):
+        """At startup: what is held seeds again, and every torrent gets the account's tracker."""
+        account.start(self.handles)
+        _resume_held(self.fleet_dir, held, self.handles)
+
+    def keep_seeding(self, held):
+        """Before each plan is applied: nothing to do, no one else changes this session's torrents."""
+
+    def fetch(self, model, files):
+        """(the torrent's folder name, the files placed), or FetchError."""
+        return fetch_model(model, files, self.fleet_dir, self.handles)
+
+    @contextlib.contextmanager
+    def dropping(self, entry, last):
+        """Around deleting one held file; last: nothing else of its torrent is held."""
+        yield
+        if last:
+            self.release(entry.infohash)
+
+    def release(self, infohash):
+        """Stop seeding a torrent nothing is held of."""
+        handle = self.handles.pop(infohash, None)
+        if handle is not None:
+            with contextlib.suppress(Exception):
+                _get_session().remove_torrent(handle)
+
+
+def client_of(args, fleet_dir):
+    """The client the torrents run in: --client qbittorrent, else pf's own session. Exits with the reason when
+    qBittorrent cannot be used."""
+    if getattr(args, "client", None) != "qbittorrent":
+        return Session(fleet_dir)
+    from pirateface.fleet.qbittorrent import QBittorrentSession, Unusable
+
+    try:
+        return QBittorrentSession(fleet_dir, max_down=config.SWARM_DOWNLOAD_RATE, max_up=config.SWARM_UPLOAD_RATE)
+    except Unusable as e:
+        sys.exit(f"error: {e}")
+
+
 def fleet_dir_of(args):
     """--dir when given, else a dedicated Smart Seeding subdirectory of the CLI's cache directory."""
     return Path(args.dir) if args.dir else Path(config.CACHE_DIR) / "fleet"
@@ -103,21 +153,21 @@ def _run_locked(args, fleet_dir):
         sys.exit(f"error: could not use the Smart Seeding directory {fleet_dir}: {e}")
     node = node_id(fleet_dir)
     name = getattr(args, "name", None)
-    handles = {}
+    client = client_of(args, fleet_dir)
+    handles = client.handles
     with reporting(args.stats_dir, fleet_dir, handles) as stats, _builder(args, fleet_dir, held, handles) as builder:
         try:
             if args.budget or args.unrecorded:  # a budget of 0 has no space for them to take
                 _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
         except OSError as e:
             sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
-        _seed(args, fleet_dir, held, handles, stats, node, name, builder)
+        _seed(args, fleet_dir, held, client, stats, node, name, builder)
 
 
-def _seed(args, fleet_dir, held, handles, stats, node, name, builder):
-    account.start(handles)
-    _resume_held(fleet_dir, held, handles)
+def _seed(args, fleet_dir, held, client, stats, node, name, builder):
+    client.resume(held)
     plan_box = {}
-    live = RateSnapshot(handles, plan_box)
+    live = RateSnapshot(client.handles, plan_box)
     heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
     heartbeat.start(args.budget, held, live, node, name)
     if not args.budget:
@@ -141,17 +191,18 @@ def _seed(args, fleet_dir, held, handles, stats, node, name, builder):
             ("smart-seed", "pledged " + ui.gb(args.budget) + f" in {fleet_dir}"),
             ("plan", f"{len(current.models)} models, {ui.gb(current.allocated_bytes)} allocated"),
             ("holding", f"{len(held.entries)} files"),
+            ("client", client.name),
         ]
     )
-    _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name, builder)
+    _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, name, builder)
 
 
-def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name, builder):
+def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, name, builder):
     backoff = BACKOFF_START
     wait = builder.wait if builder else time.sleep
     while True:
         try:
-            _apply(args.budget, current, fleet_dir, held, handles, stats, builder.reserve() if builder else 0)
+            _apply(args.budget, current, fleet_dir, held, client, stats, builder.reserve() if builder else 0)
             if stats:
                 stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots(), node, name)
@@ -186,21 +237,22 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, 
         wait(delay)
 
 
-def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None, reserve=0):
+def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
-    _demote_unverified(fleet_dir, held, handles)
+    client.keep_seeding(held)
+    _demote_unverified(fleet_dir, held, client.handles)
     built = built_here(fleet_dir, held.entries)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built, reserve)
     if stats:
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
-        _evict(entry, fleet_dir, held, handles)
+        _evict(entry, fleet_dir, held, client)
     for job in decision.jobs:
         if stats:
             stats.phase("fetching")
-        _fetch(job, fleet_dir, held, handles, stats)
+        _fetch(job, held, client, stats)
         held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
     for repo_id, path, why in decision.skipped:
         print(f"[pirateface] smart-seed: skipped {repo_id} {path}: {why}")
@@ -349,18 +401,15 @@ def _demote_unverified(fleet_dir, held, handles):
     held.entries = kept
 
 
-def _evict(entry, fleet_dir, held, handles):
+def _evict(entry, fleet_dir, held, client):
     """Delete one held file the plan named for eviction -- only files this command placed, only inside
     the Smart Seeding directory -- and stop seeding the torrent when its last file is gone."""
     held.entries.remove(entry)
-    if on_disk(fleet_dir, entry):
-        file_path(fleet_dir, entry).unlink()
-        print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
-    if not any(other.infohash == entry.infohash for other in held.entries):
-        handle = handles.pop(entry.infohash, None)
-        if handle is not None:
-            with contextlib.suppress(Exception):
-                _get_session().remove_torrent(handle)
+    last = not any(other.infohash == entry.infohash for other in held.entries)
+    with client.dropping(entry, last):
+        if on_disk(fleet_dir, entry):
+            file_path(fleet_dir, entry).unlink()
+            print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
 
 
 def _record_fetched(held, model, name, placed, partials):
@@ -384,14 +433,14 @@ def _record_fetched(held, model, name, placed, partials):
         )
 
 
-def _fetch(job, fleet_dir, held, handles, stats=None):
+def _fetch(job, held, client, stats=None):
     """Download one model's missing files, then record them. A model whose bytes did not arrive keeps
     whatever files did: libtorrent re-checks them on the next attempt instead of starting over. Placed
     files are recorded complete; files with partial bytes on disk are recorded as partials so the
     disk budget counts them and they can be evicted like any other held file."""
     model = job.model
     try:
-        name, placed = fetch_model(model, job.files, fleet_dir, handles)
+        name, placed = client.fetch(model, job.files)
         partials = ()
         failed = False
     except (FetchError, RuntimeError, TimeoutError, OSError) as e:
@@ -404,19 +453,16 @@ def _fetch(job, fleet_dir, held, handles, stats=None):
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
     if not name:
-        _release_if_unheld(model.infohash, held, handles)
+        _release_if_unheld(model.infohash, held, client)
         return
     _record_fetched(held, model, name, placed, partials)
     if failed:
-        _release_if_unheld(model.infohash, held, handles)
+        _release_if_unheld(model.infohash, held, client)
 
 
-def _release_if_unheld(infohash, held, handles):
+def _release_if_unheld(infohash, held, client):
     """Drop a failed fetch's torrent from the session when nothing of it is held. A stalled handle otherwise stays
     for the life of the process with the merkle trees libtorrent allocated for it; the next fetch adds it again."""
     if any(entry.infohash == infohash for entry in held.entries):
         return
-    h = handles.pop(infohash, None)
-    if h is not None:
-        with contextlib.suppress(Exception):
-            _get_session().remove_torrent(h)
+    client.release(infohash)

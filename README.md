@@ -58,6 +58,7 @@ pf seed --per-file          # one swarm per shared file (1 MiB+), on by default 
 pf seed --budget 200G       # download and seed the most-needed model files, in a dedicated folder
                             # (pf smart-seed --budget 200G is the same command)
                             # a saved account key is announced on its own tracker; seeding points count that
+                            # (--client qbittorrent runs the torrents in qBittorrent, which keeps seeding after pf stops)
 pf seed --budget 200G --build  # also build queued models, submit them under your account, and seed them
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face

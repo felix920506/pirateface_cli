@@ -81,7 +81,7 @@ class CheckingIsNotStallTests(unittest.TestCase):
             fleet = Path(tmp)
             fetch = mock.Mock(side_effect=[("a", first), KeyboardInterrupt])
             with mock.patch.object(runner, "fetch_model", fetch), self.assertRaises(KeyboardInterrupt):
-                runner._apply(10**6, plan, fleet, Store(fleet), {})
+                runner._apply(10**6, plan, fleet, Store(fleet), runner.Session(fleet))
             again = Store(fleet)
             again.load()
             self.assertEqual([(e.infohash, e.path) for e in again.entries], [("a" * 40, "a.bin")])

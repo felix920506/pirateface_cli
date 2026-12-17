@@ -9,7 +9,8 @@ _SMART_SEED_DESCRIPTION = (
     "re-checks the plan about every 45 minutes and evicts only the files the plan names, and only when "
     "higher-priority files need the space. Files are only ever placed inside the Smart Seeding directory; user "
     "download folders are never touched. A saved account key is announced on its own tracker, which is what "
-    "seeding points are counted from. Keeps running to keep seeding; Ctrl-C stops it."
+    "seeding points are counted from. Keeps running to keep seeding; Ctrl-C stops it. With --client "
+    "qbittorrent the torrents run in qBittorrent instead, which keeps seeding after pf stops; pf runs to follow the plan."
 )
 
 
@@ -84,6 +85,14 @@ def _add_smart_seed_options(fl, budget_required=True):
         metavar="N",
         help="with --build: HTTP connections that fetch each file from Hugging Face at once, 1 to 8 (default 4)",
     )
+    fl.add_argument(
+        "--client",
+        choices=("internal", "qbittorrent"),
+        default=None,
+        help="where the torrents run: pf's own session (internal, the default; seeds while pf runs) or "
+        "qBittorrent over its Web UI (QBT_URL, QBT_USER, QBT_PASS; keeps seeding after pf stops). "
+        "qBittorrent must see --dir at the same path. Not with --build",
+    )
 
 
 def register(sub):
@@ -112,6 +121,9 @@ def run(args):
         sys.exit("error: --hashing-threads requires --build when a budget is set")
     if not args.budget and not args.build:
         sys.exit("error: --budget 0 needs --build; to download and seed, use a budget above zero bytes")
+    if args.build and args.client == "qbittorrent":
+        # The builder seeds from pf's own session, which would then run beside qBittorrent, outside its network settings.
+        sys.exit("error: --build does not work with --client qbittorrent: built models are seeded by pf's own session")
     from pirateface import fleet
 
     return fleet.run(args)

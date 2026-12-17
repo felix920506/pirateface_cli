@@ -40,30 +40,34 @@ def _magnet(infohash):
     raise FetchError(f"{infohash} is not a v1 (40-hex) or v2 (64-hex) infohash")
 
 
-def _torrent_params(model, saved=None):
-    """Add-torrent params for one plan model: the site's public trackers, plus the site's .torrent when
-    it is listed there so the commit-pinned web seed and file list are known without waiting on a peer.
+def torrent_bytes(model, saved=None):
+    """The .torrent for one plan model, or None. It can be another revision's: the caller checks the infohash.
     saved: the .torrent kept for a model built here, used first: the site may have no copy of it, and the repo's
     listed .torrent may be another revision."""
-    atp = lt.parse_magnet_uri(_magnet(model.infohash))
-    atp.trackers = list(api.TRACKERS)
     # The plan names the exact torrent by infohash, while the repo's current .torrent may be a newer revision.
     # Ask for the planned torrent first, so its web seeds stay attached; only if the site has no copy of it,
     # fall back to the repo's listed .torrent.
-    data = None
     if saved is not None:
         with contextlib.suppress(OSError, RuntimeError):
             local = saved.read_bytes()
             lt.torrent_info(local)  # a damaged file raises here, and the site is asked instead
-            data = local
-    data = data or api.download(f"/api/torrents/{model.infohash}.torrent")
-    if not data:
-        try:
-            data = api.torrent_file(model.repo_id)
-        except api.Unreachable:
-            data = None
-        except api.LicenseRequired:
-            data = None  # a gate the site may lift later; the magnet still works without the pinned file list
+            return local
+    if data := api.download(f"/api/torrents/{model.infohash}.torrent"):
+        return data
+    try:
+        return api.torrent_file(model.repo_id)
+    except api.Unreachable:
+        return None
+    except api.LicenseRequired:
+        return None  # a gate the site may lift later; the magnet still works without the pinned file list
+
+
+def _torrent_params(model, saved=None):
+    """Add-torrent params for one plan model: the site's public trackers, plus the site's .torrent when
+    it is listed there so the commit-pinned web seed and file list are known without waiting on a peer."""
+    atp = lt.parse_magnet_uri(_magnet(model.infohash))
+    atp.trackers = list(api.TRACKERS)
+    data = torrent_bytes(model, saved)
     if data:
         with contextlib.suppress(RuntimeError):
             ti = lt.torrent_info(data)

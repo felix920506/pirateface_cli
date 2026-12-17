@@ -62,9 +62,11 @@ class QBittorrent:
         )
         self.op.addheaders = [("Referer", self.base)]
         # No login needed when "Bypass authentication for clients on localhost" is on.
+        self.credentials = None
         if os.environ.get("QBT_USER"):
             warn_plain_http(self.base, "qBittorrent")
-            self.call("auth/login", {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")})
+            self.credentials = {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")}
+            self.call("auth/login", self.credentials)
         try:
             self.call("app/version")
         except urllib.error.HTTPError as e:
@@ -74,14 +76,26 @@ class QBittorrent:
             raise
 
     def call(self, path, form=None, body=None, content_type=None, text=True, timeout=30):
+        """One Web API call. A 403 after a login is the session expiring (the Web UI's session timeout, an hour
+        by default, matters to a long-running pf smart-seed): log in again and retry once."""
         if form is not None:
             body = urllib.parse.urlencode(form).encode()
+        try:
+            data = self._open(path, body, content_type, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code != 403 or not self.credentials or path == "auth/login":
+                raise
+            self._open("auth/login", urllib.parse.urlencode(self.credentials).encode(), None, timeout)
+            data = self._open(path, body, content_type, timeout)
+        return data.decode() if text else data
+
+    def _open(self, path, body, content_type, timeout):
         req = _http_request(self.base + "/api/v2/" + path, data=body)
         if content_type:
             req.add_header("Content-Type", content_type)
         try:
             with self.op.open(req, timeout=timeout) as r:
-                data = r.read()
+                return r.read()
         except urllib.error.HTTPError as error:
             if 300 <= error.code < 400:
                 where = error.headers.get("Location") or "another host"
@@ -90,7 +104,6 @@ class QBittorrent:
                     "that redirects to it"
                 ) from error
             raise
-        return data.decode() if text else data
 
     def torrents(self, timeout=30):
         return json.loads(self.call("torrents/info", timeout=timeout))
@@ -156,6 +169,15 @@ class QBittorrent:
             if error.code != 404:
                 raise
             self.call("torrents/resume", {"hashes": torrent_hash})
+
+    def stop(self, torrent_hash):
+        try:
+            self.call("torrents/stop", {"hashes": torrent_hash})
+        except urllib.error.HTTPError as error:
+            # torrents/stop replaced torrents/pause in qBittorrent 5.0 (WebAPI 2.11); 404 means the older build.
+            if error.code != 404:
+                raise
+            self.call("torrents/pause", {"hashes": torrent_hash})
 
     def revive(self, v1):
         """Recheck and resume a torrent left in missingFiles or error, e.g. after its files were relinked
