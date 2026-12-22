@@ -20,7 +20,7 @@ from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client.files import Unsafe, _relative, files_in
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import account, apply, heartbeat, plan
-from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
+from pirateface.fleet.download import FetchError, Unusable, _torrent_params, fetch_model
 from pirateface.fleet.node import node_id
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.stats import reporting
@@ -41,6 +41,8 @@ from pirateface.fleet.store import (
     unrecorded,
 )
 from pirateface.magnet import _CHECKING
+from pirateface.seed import user
+from pirateface.seed.clients import LoginRefused
 
 _INFOHASH = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -89,16 +91,14 @@ class Session:
 
 
 def client_of(args, fleet_dir):
-    """The client the torrents run in: --client qbittorrent, else pf's own session. Exits with the reason when
-    qBittorrent cannot be used."""
+    """The client the torrents run in: --client qbittorrent, else pf's own session. Unusable when qBittorrent
+    cannot be used."""
     if getattr(args, "client", None) != "qbittorrent":
         return Session(fleet_dir)
-    from pirateface.fleet.qbittorrent import QBittorrentSession, Unusable
+    from pirateface.fleet.qbittorrent import QBittorrentSession
 
-    try:
-        return QBittorrentSession(fleet_dir, max_down=config.SWARM_DOWNLOAD_RATE, max_up=config.SWARM_UPLOAD_RATE)
-    except Unusable as e:
-        sys.exit(f"error: {e}")
+    user.YES = user.YES or getattr(args, "yes", False)  # -y also answers the question about announcing to every tier
+    return QBittorrentSession(fleet_dir, max_down=config.SWARM_DOWNLOAD_RATE, max_up=config.SWARM_UPLOAD_RATE)
 
 
 def fleet_dir_of(args):
@@ -128,7 +128,7 @@ def run(args):
     try:
         with lock(fleet_dir, exclusive=args.build):
             _run_locked(args, fleet_dir)
-    except DirectoryBusy as e:
+    except (DirectoryBusy, Unusable, LoginRefused) as e:
         sys.exit(f"error: {e}")
     except OSError as e:
         if not args.build:
@@ -404,12 +404,12 @@ def _demote_unverified(fleet_dir, held, handles):
 def _evict(entry, fleet_dir, held, client):
     """Delete one held file the plan named for eviction -- only files this command placed, only inside
     the Smart Seeding directory -- and stop seeding the torrent when its last file is gone."""
-    held.entries.remove(entry)
-    last = not any(other.infohash == entry.infohash for other in held.entries)
+    last = not any(other.infohash == entry.infohash for other in held.entries if other is not entry)
     with client.dropping(entry, last):
         if on_disk(fleet_dir, entry):
             file_path(fleet_dir, entry).unlink()
             print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
+    held.entries.remove(entry)  # only now: a file that could not be deleted still takes its space
 
 
 def _record_fetched(held, model, name, placed, partials):

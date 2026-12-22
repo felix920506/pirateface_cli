@@ -5,12 +5,16 @@ multipart add all go through the code pf runs. A "download" in the fake writes t
 path, as qBittorrent would; a stalled one moves nothing.
 
 What a mistake here costs: a torrent the user already had is reprioritised, stopped or removed; files land where
-the manifest does not look; a stalled fetch keeps downloading after pf stopped counting it.
+the manifest does not look, or where pf cannot delete them; a stalled fetch keeps downloading after pf stopped
+counting it.
 """
 
 import functools
+import http.client
 import io
 import json
+import os
+import signal
 import tempfile
 import unittest
 import urllib.error
@@ -26,15 +30,15 @@ import libtorrent as lt
 from pirateface import config
 from pirateface.cli import smart_seed
 from pirateface.client import api
-from pirateface.fleet import runner
-from pirateface.fleet.download import FetchError
+from pirateface.fleet import qbittorrent, runner
+from pirateface.fleet.download import FetchError, Unusable
 from pirateface.fleet.plan import Plan, PlanFile, PlanModel
-from pirateface.fleet.qbittorrent import TAG, QBittorrentSession, Unusable
+from pirateface.fleet.qbittorrent import TAG, QBittorrentSession, _with_trackers
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.stats import Stats
 from pirateface.fleet.store import HeldFile, Store
 from pirateface.seed import hybrid
-from pirateface.seed.clients import QBittorrent
+from pirateface.seed.clients import LoginRefused, QBittorrent
 
 FILES = {"a.bin": b"A" * 3000, "b.bin": b"B" * 5000}
 _KEEP = []
@@ -80,12 +84,13 @@ def _multipart(body, content_type):
 
 class FakeQbt(QBittorrent):
     """qBittorrent's Web API in memory. download: "complete" writes the wanted files when the torrent is started,
-    "stall" never moves a byte."""
+    "stall" never moves a byte. elsewhere: the folder its files really go to, as in a container without the mount."""
 
-    def __init__(self, version="v5.0.2", prefs=None, download="complete", metadata=True):  # no real login
+    def __init__(self, version="v5.0.2", prefs=None, download="complete", elsewhere=None):  # no real login
         self.base = "http://fake"
-        self.metadata = metadata
+        self.elsewhere = elsewhere
         self.credentials = None
+        self.refused = False
         self.version = version
         self.prefs = {"incomplete_files_ext": False, **(prefs or {})}
         self.download = download
@@ -125,6 +130,11 @@ class FakeQbt(QBittorrent):
         self.torrent_data[h] = data
         return h
 
+    def disk(self, h, entry):
+        """Where one file really is."""
+        path = Path(self.rows[h]["save_path"], entry["name"])
+        return Path(self.elsewhere, *path.parts[1:]) if self.elsewhere else path
+
     def calls(self, path):
         return [form for p, form in self.log if p == path]
 
@@ -135,7 +145,7 @@ class FakeQbt(QBittorrent):
             return
         for entry in self.files[h]:
             if entry["priority"] > 0 and entry["progress"] < 1:
-                target = Path(row["save_path"], entry["name"])
+                target = self.disk(h, entry)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(FILES.get(entry["name"].split("/", 1)[1], b"\0" * entry["size"]))
                 entry["progress"] = 1.0
@@ -167,15 +177,12 @@ class FakeQbt(QBittorrent):
             return [dict(e) for e in self.files.get(a["hash"], [])]
         if path == "torrents/export":
             return self.torrent_data[a["hash"]]
-        if path == "torrents/add" and "urls" in a:
-            # A magnet: qBittorrent lists it at once; its files appear when a peer sends the metadata.
-            h = self.put(DATA, a["savepath"], tags=a.get("tags", ""))
-            if not self.metadata:
-                self.files[h] = []
-            return {"added_torrent_ids": [h]}
         if path == "torrents/add":
             h = self.put(a["torrents"], a["savepath"], tags=a.get("tags", ""))
             return {"added_torrent_ids": [h]}
+        if path == "torrents/trackers":
+            tiers = lt.bdecode(self.torrent_data[a["hash"]]).get(b"announce-list", [])
+            return [{"url": "** [DHT] **"}, *({"url": url.decode()} for tier in tiers for url in tier)]
         if path == "torrents/setShareLimits":
             required = (
                 "ratioLimit",
@@ -201,13 +208,17 @@ class FakeQbt(QBittorrent):
                 self.rows[h]["state"] = "stoppedUP"
         elif path == "torrents/delete":
             for h in hashes:
+                if h in self.rows and a["deleteFiles"] == "true":
+                    for entry in self.files[h]:
+                        self.disk(h, entry).unlink(missing_ok=True)
                 self.rows.pop(h, None)
         elif path == "torrents/recheck":
             for h in hashes:
                 self.rows[h]["state"] = "stalledUP"
                 for entry in self.files[h]:
-                    on_disk = Path(self.rows[h]["save_path"], entry["name"]).is_file()
-                    entry["progress"] = 1.0 if on_disk else 0.0
+                    entry["progress"] = 1.0 if self.disk(h, entry).is_file() else 0.0
+                whole = all(entry["progress"] == 1 for entry in self.files[h])
+                self.rows[h].update(progress=float(whole), amount_left=int(not whole))
         return b"Ok."
 
 
@@ -224,6 +235,8 @@ class Base(unittest.TestCase):
             mock.patch.object(api, "TRACKERS", ["udp://tracker.test:6969/announce"]),
             mock.patch("pirateface.fleet.qbittorrent.POLL_SECONDS", 0.01),
             mock.patch("pirateface.ui.banner"),
+            mock.patch.object(qbittorrent, "read_key", return_value=None),  # not this machine's own key
+            mock.patch.object(QBittorrent, "_RECHECK_START_GRACE", 0.01),
         ]
         for patch in patches:
             patch.start()
@@ -231,7 +244,9 @@ class Base(unittest.TestCase):
 
     def session(self, qbt=None, **options):
         self.qbt = qbt or FakeQbt()
-        return QBittorrentSession(self.fleet, qbt=self.qbt, **options)
+        session = QBittorrentSession(self.fleet, qbt=self.qbt, **options)
+        self.qbt.log.clear()  # the checks at startup
+        return session
 
 
 class Setup(Base):
@@ -242,6 +257,31 @@ class Setup(Base):
     def test_refuses_renamed_incomplete_files(self):
         with self.assertRaisesRegex(Unusable, r"\.!qB"):
             self.session(FakeQbt(prefs={"incomplete_files_ext": True}))
+
+    def test_a_folder_qbittorrent_does_not_share_stops_pf_before_anything_is_added(self):
+        with tempfile.TemporaryDirectory() as container:
+            qbt = FakeQbt(elsewhere=container)
+            with self.assertRaisesRegex(Unusable, "does not use the same"):
+                self.session(qbt)
+        self.assertEqual((qbt.rows, list(self.fleet.iterdir())), ({}, []))
+        self.assertEqual(len(qbt.calls("torrents/add")), 1)  # only the probe
+
+    def test_the_check_of_a_shared_folder_leaves_nothing_behind(self):
+        qbt = FakeQbt()
+        QBittorrentSession(self.fleet, qbt=qbt)
+        self.assertEqual((qbt.rows, list(self.fleet.iterdir())), ({}, []))
+        self.assertFalse(qbt.calls("torrents/setForceStart") + qbt.calls("torrents/start"))
+
+    def test_pf_exits_with_the_reason(self):
+        args = SimpleNamespace(
+            budget=1, dir=str(self.fleet), max_down=None, max_up=None, build=False, client="qbittorrent"
+        )
+        for error in (Unusable("not shared"), LoginRefused("refused")):
+            with (
+                mock.patch.object(qbittorrent, "QBittorrentSession", side_effect=error),
+                self.assertRaisesRegex(SystemExit, f"error: {error}"),
+            ):
+                runner.run(args)
 
     def test_build_is_refused(self):
         args = SimpleNamespace(budget=1, max_size=None, build=True, client="qbittorrent")
@@ -269,7 +309,7 @@ class Fetch(Base):
                 "paused": "true",
             },
         )
-        self.assertEqual(add["torrents"], DATA)
+        self.assertEqual(lt.torrent_info(add["torrents"]).info_section(), lt.torrent_info(DATA).info_section())
         self.assertTrue((self.dir / NAME / "a.bin").is_file())
         self.assertFalse((self.dir / NAME / "b.bin").exists())  # never wanted, never written
         (limits,) = self.qbt.calls("torrents/setShareLimits")
@@ -351,6 +391,82 @@ class Fetch(Base):
         h = next(iter(self.qbt.rows))
         self.assertEqual({e["priority"] for e in self.qbt.files[h]}, {0})
 
+    def test_a_model_without_a_torrent_is_skipped(self):
+        session = self.session()
+        with (
+            mock.patch.object(api, "torrent_file", return_value=None),
+            self.assertRaisesRegex(FetchError, "no .torrent"),
+        ):
+            session.fetch(_model(), _model().files)
+        self.assertEqual(self.qbt.rows, {})
+
+    def partly(self, then):
+        """A session whose download writes half of a.bin, then has qBittorrent do `then` on each later call."""
+        session = self.session(FakeQbt(download="stall"))
+        answer = self.qbt.answer
+
+        def partly(path, a):
+            if self.qbt.calls("torrents/setForceStart") and path == "torrents/info":
+                h = next(iter(self.qbt.rows))
+                target = self.qbt.disk(h, self.qbt.files[h][0])
+                if target.exists():
+                    then()
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"A" * 1500)
+                self.qbt.files[h][0]["progress"] = 0.5
+            return answer(path, a)
+
+        patch = mock.patch.object(self.qbt, "answer", partly)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return session
+
+    def test_a_qbittorrent_restart_during_a_download_records_the_partial(self):
+        def gone():
+            raise ConnectionResetError("restarting")
+
+        session = self.partly(gone)
+        held = Store(self.fleet)
+        runner._fetch(SimpleNamespace(model=_model(), files=_model().files), held, session)
+        self.assertEqual([(e.path, e.partial) for e in held.entries], [("a.bin", True)])
+
+    @unittest.skipIf(os.name == "nt", "os.kill ends the process on Windows")
+    def test_sigterm_stops_the_download_as_ctrl_c_does(self):
+        before = signal.getsignal(signal.SIGTERM)
+        session = self.partly(lambda: os.kill(os.getpid(), signal.SIGTERM))
+        with self.assertRaises(SystemExit) as caught:
+            session.fetch(_model(), _model().files)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual({e["priority"] for e in self.qbt.files[V2[:40]]}, {0})
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_first_bytes_pf_cannot_see_stop_pf_and_are_removed(self):
+        session = self.session()
+        with tempfile.TemporaryDirectory() as container, mock.patch.object(qbittorrent, "SEE_SECONDS", 0.05):
+            self.qbt.elsewhere = container
+            with self.assertRaisesRegex(Unusable, "does not use the same"):
+                session.fetch(_model(), _model().files)
+            self.assertFalse([p for p in Path(container).rglob("*") if p.is_file()])
+        self.assertEqual(self.qbt.rows, {})
+
+    def test_first_bytes_pf_cannot_delete_stop_pf(self):
+        session = self.session()
+        with (
+            mock.patch.object(qbittorrent, "_cannot_delete", return_value=True),
+            self.assertRaisesRegex(Unusable, "may not delete"),
+        ):
+            session.fetch(_model(), _model().files)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "needs file permissions")
+    def test_a_file_in_a_folder_pf_may_not_write_cannot_be_deleted(self):
+        folder = self.fleet / "theirs"
+        folder.mkdir()
+        (folder / "a.bin").write_bytes(b"a")
+        self.assertFalse(qbittorrent._cannot_delete(folder / "a.bin"))
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o755)
+        self.assertTrue(qbittorrent._cannot_delete(folder / "a.bin"))
+
     def test_the_runner_records_what_qbittorrent_placed(self):
         session = self.session()
         plan = Plan(10**6, 8000, (_model(),), ())
@@ -369,31 +485,53 @@ class Fetch(Base):
         self.assertEqual((download, pending), (4, []))
 
 
-class Magnet(Base):
-    """The site has no .torrent for the model: the magnet is added, and stops once a peer sends the file list."""
+class Trackers(Base):
+    MINE = "https://tracker.test:6970/abc/announce"
 
     def setUp(self):
         super().setUp()
-        patch = mock.patch.object(api, "torrent_file", return_value=None)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (
+            mock.patch.object(qbittorrent, "read_key", return_value="pfct_x"),
+            mock.patch.object(qbittorrent, "seeding_tracker", side_effect=lambda: self.answer),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.answer = self.MINE
+        self.on = {"announce_to_all_trackers": True, "announce_to_all_tiers": True}
 
-    def test_the_magnet_stops_at_metadata_and_announces_to_the_site_trackers(self):
-        session = self.session()
-        model = _model()
-        session.fetch(model, model.files)
-        (add,) = self.qbt.calls("torrents/add")
-        self.assertEqual(add["stopCondition"], "MetadataReceived")
-        self.assertTrue(add["urls"].startswith(f"magnet:?xt=urn:btih:{V1}&tr=udp%3A%2F%2Ftracker.test"))
-        self.assertNotIn("stopped", add)
-        self.assertTrue((self.dir / NAME / "b.bin").is_file())
+    def tiers(self, data):
+        return [[url.decode() for url in tier] for tier in lt.bdecode(data)[b"announce-list"]]
 
-    def test_no_metadata_in_time_removes_the_magnet_again(self):
-        session = self.session(FakeQbt(metadata=False))
-        model = _model()
-        with mock.patch.object(config, "METADATA_TIMEOUT", 0.05), self.assertRaisesRegex(FetchError, "file list"):
-            session.fetch(model, model.files)
-        self.assertEqual(self.qbt.rows, {})
+    def test_the_accounts_tracker_goes_into_the_torrent_on_its_own_tier_in_place_of_another_accounts(self):
+        old = _with_trackers(DATA, "https://tracker.test:6970/old/announce")
+        self.assertEqual(self.tiers(old)[-1], ["https://tracker.test:6970/old/announce"])
+        new = _with_trackers(old, self.MINE)
+        self.assertEqual(self.tiers(new), [["udp://tracker.test:6969/announce"], [self.MINE]])
+        self.assertEqual(str(lt.torrent_info(new).info_hashes().v2), V2)
+
+    def test_a_torrent_without_trackers_gets_the_sites(self):
+        bare = {k: v for k, v in lt.bdecode(DATA).items() if k not in (b"announce", b"announce-list")}
+        self.assertEqual(self.tiers(_with_trackers(lt.bencode(bare), None)), [["udp://tracker.test:6969/announce"]])
+
+    def test_a_held_torrent_added_before_the_tracker_was_known_is_added_again_once(self):
+        self.answer = None  # the site is down
+        session = self.session(FakeQbt(prefs=self.on))
+        (self.dir / NAME).mkdir(parents=True)
+        (self.dir / NAME / "a.bin").write_bytes(FILES["a.bin"])
+        held = _store([_held("a.bin")])
+        session.keep_seeding(held)
+        self.answer = self.MINE
+        session.keep_seeding(held)
+        session.keep_seeding(held)
+        first, second = self.qbt.calls("torrents/add")
+        self.assertEqual([[self.MINE] in self.tiers(add["torrents"]) for add in (first, second)], [False, True])
+        self.assertEqual([d["deleteFiles"] for d in self.qbt.calls("torrents/delete")], ["false"])
+
+    def test_without_a_terminal_the_global_announce_setting_is_left_alone(self):
+        with mock.patch("sys.stdin.isatty", return_value=False):
+            qbt = FakeQbt()
+            QBittorrentSession(self.fleet, qbt=qbt)
+        self.assertFalse(qbt.calls("app/setPreferences"))
 
 
 class KeepSeeding(Base):
@@ -437,18 +575,16 @@ class KeepSeeding(Base):
         self.assertEqual([f["hashes"] for f in self.qbt.calls("torrents/recheck")], [h])
         self.assertTrue(self.qbt.rows[h]["force_start"])
 
-    def test_a_smart_seeding_torrent_saving_elsewhere_is_added_again_in_its_own_folder(self):
+    def test_a_tagged_torrent_outside_this_directory_is_left_alone(self):
         session = self.session()
-        old = self.qbt.put(
-            DATA, str(self.fleet), tags=TAG, state="missingFiles"
-        )  # the layout before per-torrent folders
-        session.keep_seeding(_store(self.held_on_disk("a.bin")))
-        (row,) = self.qbt.rows.values()
-        self.assertEqual((row["hash"], row["save_path"]), (old, str(self.dir.resolve())))
-        (delete,) = self.qbt.calls("torrents/delete")
-        self.assertEqual(delete["deleteFiles"], "false")
-        priorities = {e["name"].split("/", 1)[1]: e["priority"] for e in self.qbt.files[old]}
-        self.assertEqual(priorities, {"a.bin": 1, "b.bin": 0})
+        other_run = self.qbt.put(DATA, str(self.fleet.parent / "fleet2" / V1), tags=TAG, state="forcedUP")
+        users = self.qbt.put(_other_torrent()[0], "/home/someone/downloads", tags=TAG, state="uploading")
+        session.keep_seeding(_store([]))
+        session.keep_seeding(_store(self.held_on_disk("a.bin")))  # held here too: it stays the other run's
+        with self.assertRaisesRegex(FetchError, "leaves it alone"):
+            session.fetch(_model(), _model().files)
+        self.assertEqual(set(self.qbt.rows), {other_run, users})
+        self.assertFalse([p for p, _ in self.qbt.log if p not in ("torrents/info", "torrents/files")])
 
     def test_a_held_file_the_check_finds_damaged_becomes_partial(self):
         session = self.session()
@@ -489,6 +625,19 @@ class Dropping(Base):
         self.assertEqual(priorities, {"a.bin": (0, 0.0), "b.bin": (1, 1.0)})
         self.assertEqual(len(self.qbt.calls("torrents/recheck")), 1)
 
+    def test_a_file_that_could_not_be_deleted_is_not_forgotten(self):
+        session = self.session()
+        session.fetch(_model(), _model().files)
+        held = _store([_held("a.bin")])
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("denied")), self.assertRaises(OSError):
+            runner._evict(held.entries[0], self.fleet, held, session)
+        self.assertEqual(held.entries, [_held("a.bin")])
+        with mock.patch.object(qbittorrent, "_cannot_delete", return_value=True), self.assertRaises(Unusable):
+            runner._evict(held.entries[0], self.fleet, held, session)
+        self.assertEqual(held.entries, [_held("a.bin")])
+        runner._evict(held.entries[0], self.fleet, held, session)
+        self.assertEqual((held.entries, (self.dir / NAME / "a.bin").exists()), ([], False))
+
     def test_the_last_file_takes_the_torrent_out_first_keeping_files(self):
         session = self.session()
         model = _model()
@@ -516,15 +665,48 @@ class Relogin(unittest.TestCase):
             self.assertEqual(qbt.call("app/version"), "v5.0.2")
         self.assertEqual(opened, ["app/version", "auth/login", "app/version"])
 
-    def test_a_refusal_after_logging_in_again_is_not_retried_forever(self):
+    def test_a_password_refused_on_the_way_is_never_sent_again(self):
         qbt = FakeQbt()
         qbt.credentials = {"username": "u", "password": "p"}
-        forbidden = urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO())
-        with (
-            mock.patch.object(qbt, "_open", side_effect=[forbidden, b"Fails.", forbidden]),
-            self.assertRaises(urllib.error.HTTPError),
-        ):
-            qbt.call("app/version")
+        opened = []
+
+        def _open(path, body, content_type, timeout):
+            opened.append(path)
+            if path == "auth/login":
+                return b"Fails."
+            raise urllib.error.HTTPError("u", 403, "Forbidden", {}, io.BytesIO())
+
+        with mock.patch.object(qbt, "_open", _open):
+            for _ in range(3):
+                with self.assertRaises(LoginRefused):
+                    qbt.call("app/version")
+        self.assertEqual(opened.count("auth/login"), 1)
+
+    def test_an_answer_cut_short_is_a_connection_error(self):
+        qbt = FakeQbt()
+        qbt.op = mock.Mock()
+        qbt.op.open.side_effect = http.client.IncompleteRead(b"{")
+        with self.assertRaises(ConnectionError):
+            QBittorrent._open(qbt, "app/version", None, None, 1)
+
+    def test_a_password_refused_at_the_start_is_sent_once(self):
+        for code, login in ((403, b"Fails."), (401, None), (403, None)):
+            opened = []
+
+            def _open(_self, path, *_args, code=code, login=login, opened=opened):
+                opened.append(path)
+                if path == "auth/login" and login:
+                    return login
+                raise urllib.error.HTTPError("u", code, "no", {}, io.BytesIO())
+
+            with (
+                self.subTest(code=code, login=login),
+                mock.patch.dict(os.environ, {"QBT_USER": "u", "QBT_PASS": "p"}),
+                mock.patch.object(QBittorrent, "_open", _open),
+                self.assertRaises(LoginRefused),
+            ):
+                QBittorrent()
+            self.assertEqual(opened.count("auth/login"), 1)
 
 
 @functools.cache

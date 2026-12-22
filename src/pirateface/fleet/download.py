@@ -32,6 +32,11 @@ class FetchError(Exception):
     time, a torrent errored, or the swarm stalled. Nothing held is deleted; the plan is asked again."""
 
 
+class Unusable(Exception):
+    """The torrent client cannot run Smart Seeding: not reachable, refused the login, too old, or not sharing the
+    Smart Seeding directory. pf stops with this message: asking again would not help."""
+
+
 def _magnet(infohash):
     if _V1.fullmatch(infohash):
         return f"magnet:?xt=urn:btih:{infohash}"

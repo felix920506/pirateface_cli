@@ -1,6 +1,7 @@
 """qBittorrent (Web UI) torrent client."""
 
 import contextlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -21,6 +22,8 @@ from pirateface.seed.clients.common import (
     tracker_update_loop,
     warn_plain_http,
 )
+
+REFUSED = "qBittorrent refused the login: check QBT_USER and QBT_PASS"
 
 
 def _field(boundary, name, *, filename=None, content_type=None):
@@ -62,31 +65,45 @@ class QBittorrent:
         )
         self.op.addheaders = [("Referer", self.base)]
         # No login needed when "Bypass authentication for clients on localhost" is on.
-        self.credentials = None
+        self.credentials = None  # kept only once they worked, so a refused password is sent once
+        self.refused = False
+        credentials = None
         if os.environ.get("QBT_USER"):
             warn_plain_http(self.base, "qBittorrent")
-            self.credentials = {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")}
-            self.call("auth/login", self.credentials)
+            credentials = {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")}
         try:
+            if credentials:
+                self.call("auth/login", credentials)
             self.call("app/version")
         except urllib.error.HTTPError as e:
             # Whatever auth/login answers, a 403 on any API call means we are not authorized.
-            if e.code == 403:
-                raise LoginRefused("qBittorrent refused the login: check QBT_USER and QBT_PASS") from e
+            if e.code in (401, 403):
+                raise LoginRefused(REFUSED) from e
             raise
+        self.credentials = credentials
 
     def call(self, path, form=None, body=None, content_type=None, text=True, timeout=30):
         """One Web API call. A 403 after a login is the session expiring (the Web UI's session timeout, an hour
-        by default, matters to a long-running pf smart-seed): log in again and retry once."""
+        by default, matters to a long-running pf smart-seed): log in again and retry once. When that is refused
+        (the password changed), LoginRefused, and no later call logs in: qBittorrent bans an address after a few
+        failed logins, which would lock the user out too."""
         if form is not None:
             body = urllib.parse.urlencode(form).encode()
         try:
             data = self._open(path, body, content_type, timeout)
         except urllib.error.HTTPError as e:
-            if e.code != 403 or not self.credentials or path == "auth/login":
+            if e.code != 403 or not self.credentials:
                 raise
-            self._open("auth/login", urllib.parse.urlencode(self.credentials).encode(), None, timeout)
-            data = self._open(path, body, content_type, timeout)
+            if self.refused:
+                raise LoginRefused(REFUSED) from e
+            try:
+                self._open("auth/login", urllib.parse.urlencode(self.credentials).encode(), None, timeout)
+                data = self._open(path, body, content_type, timeout)
+            except urllib.error.HTTPError as again:
+                if again.code not in (401, 403):
+                    raise
+                self.refused = True
+                raise LoginRefused(REFUSED) from again
         return data.decode() if text else data
 
     def _open(self, path, body, content_type, timeout):
@@ -104,6 +121,8 @@ class QBittorrent:
                     "that redirects to it"
                 ) from error
             raise
+        except http.client.HTTPException as error:  # stopped halfway through an answer: no OSError, unlike the rest
+            raise ConnectionError(f"qBittorrent broke off its answer: {error!r}") from error
 
     def torrents(self, timeout=30):
         return json.loads(self.call("torrents/info", timeout=timeout))
@@ -229,7 +248,8 @@ class QBittorrent:
         if answer == "Fails.":
             raise RuntimeError("qBittorrent did not take the magnet")
 
-    def add(self, data, save_dir, skip_checking=False, paused=None, stopped=None):
+    def add(self, data, save_dir, skip_checking=False, paused=None, stopped=None, options=None):
+        """Add a .torrent. options: more torrents/add form fields. Returns the ids qBittorrent names (5.2+), or []."""
         b = uuid.uuid4().hex
         fields = [(_field(b, "savepath"), f"{save_dir}\r\n")]
         if paused is not None:
@@ -238,6 +258,7 @@ class QBittorrent:
             fields.append((_field(b, "stopped"), f"{'true' if stopped else 'false'}\r\n"))
         if skip_checking:
             fields.append((_field(b, "skip_checking"), "true\r\n"))
+        fields.extend((_field(b, key), f"{value}\r\n") for key, value in (options or {}).items())
         fields.append(
             (
                 _field(b, "torrents", filename="model.torrent", content_type="application/x-bittorrent"),
